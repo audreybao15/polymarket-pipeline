@@ -104,10 +104,6 @@ class MarketWatcher:
             try:
                 log.info(f"[watcher] Connecting to WebSocket: {config.POLYMARKET_WS_HOST}")
                 async with websockets.connect(config.POLYMARKET_WS_HOST) as ws:
-                    # Verify the connection is open before sending subscriptions
-                    if not ws.open:
-                        raise ConnectionError("WebSocket handshake completed but connection is not open")
-
                     _consecutive_failures = 0
                     _backoff = 5  # reset backoff on successful connection
                     self._ws_connected = True
@@ -140,7 +136,8 @@ class MarketWatcher:
                             self._handle_ws_message(data)
                         except asyncio.TimeoutError:
                             # Send ping to keep the connection alive
-                            await ws.ping()
+                            if not ws.closed:
+                                await ws.ping()
 
             except Exception as e:
                 self._ws_connected = False
@@ -254,3 +251,4 @@ if __name__ == "__main__":
             print(f"  [{m.category}] ${m.volume:,.0f} | YES:{m.yes_price:.2f} | {m.question[:60]}")
 
     asyncio.run(_test())
+
