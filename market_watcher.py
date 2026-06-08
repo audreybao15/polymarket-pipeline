@@ -119,8 +119,9 @@ class MarketWatcher:
                             data = json.loads(msg)
                             self._handle_ws_message(data)
                         except asyncio.TimeoutError:
-                            # Send ping
-                            await ws.ping()
+                            # Send ping to keep connection alive
+                            if not ws.closed:
+                                await ws.ping()
 
             except Exception as e:
                 self._ws_connected = False
