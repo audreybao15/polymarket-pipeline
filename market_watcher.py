@@ -97,35 +97,62 @@ class MarketWatcher:
             log.warning("[watcher] websockets not installed — using polling fallback")
             return
 
+        _backoff = 5  # seconds; grows on repeated failures
+        _consecutive_failures = 0
+
         while True:
             try:
+                log.info(f"[watcher] Connecting to WebSocket: {config.POLYMARKET_WS_HOST}")
                 async with websockets.connect(config.POLYMARKET_WS_HOST) as ws:
+                    # Verify the connection is open before sending subscriptions
+                    if not ws.open:
+                        raise ConnectionError("WebSocket handshake completed but connection is not open")
+
+                    _consecutive_failures = 0
+                    _backoff = 5  # reset backoff on successful connection
                     self._ws_connected = True
-                    log.info("[watcher] WebSocket connected")
+                    log.info("[watcher] WebSocket connected — subscribing to tracked markets")
 
                     # Subscribe to tracked markets
+                    subscribed = 0
                     for market in self.tracked_markets:
                         for token in market.tokens:
                             tid = token.get("token_id")
                             if tid:
                                 sub = {"type": "subscribe", "channel": "price", "market": tid}
                                 await ws.send(json.dumps(sub))
+                                subscribed += 1
+                    log.info(f"[watcher] Subscribed to {subscribed} token(s) across {len(self.tracked_markets)} market(s)")
 
                     # Listen for updates
                     while True:
                         try:
                             msg = await asyncio.wait_for(ws.recv(), timeout=10)
                             self.stats["ws_messages"] += 1
-                            data = json.loads(msg)
+                            try:
+                                data = json.loads(msg)
+                            except json.JSONDecodeError as parse_err:
+                                log.debug(
+                                    f"[watcher] Malformed JSON from WebSocket (ignored): "
+                                    f"{parse_err} — raw={msg[:120]!r}"
+                                )
+                                continue
                             self._handle_ws_message(data)
                         except asyncio.TimeoutError:
-                            # Send ping
+                            # Send ping to keep the connection alive
                             await ws.ping()
 
             except Exception as e:
                 self._ws_connected = False
-                log.warning(f"[watcher] WebSocket error: {e}, reconnecting in 5s")
-                await asyncio.sleep(5)
+                _consecutive_failures += 1
+                # Exponential backoff capped at 60 s so we don't hammer a failing endpoint
+                _backoff = min(5 * (2 ** (_consecutive_failures - 1)), 60)
+                log.warning(
+                    f"[watcher] WebSocket connection failed (attempt {_consecutive_failures}): "
+                    f"{type(e).__name__}: {e} — retrying in {_backoff}s"
+                )
+                log.info("[watcher] Falling back to polling-only mode until WebSocket recovers")
+                await asyncio.sleep(_backoff)
 
     def _handle_ws_message(self, data: dict):
         """Process a WebSocket price update."""
@@ -154,11 +181,27 @@ class MarketWatcher:
                 break
 
     async def _polling_fallback(self):
-        """Poll Gamma API for price updates when WebSocket unavailable."""
+        """Poll Gamma API for price updates when WebSocket unavailable.
+
+        Polls aggressively (every 10 s) while the WebSocket is down so that
+        price data stays reasonably fresh in polling-only mode.  When the
+        WebSocket is healthy the loop still wakes up every 10 s but skips the
+        refresh, keeping CPU overhead negligible.
+        """
+        _ws_was_down = False
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(10)
             if self._ws_connected:
+                if _ws_was_down:
+                    log.info("[watcher] WebSocket recovered — resuming normal polling interval")
+                    _ws_was_down = False
                 continue
+            if not _ws_was_down:
+                log.warning(
+                    "[watcher] WebSocket unavailable — switching to aggressive polling "
+                    "(10 s interval) to maintain price feeds"
+                )
+                _ws_was_down = True
             await self.refresh_markets()
 
     async def run(self):
@@ -170,12 +213,25 @@ class MarketWatcher:
                 await asyncio.sleep(self._refresh_interval)
                 await self.refresh_markets()
 
-        await asyncio.gather(
+        results = await asyncio.gather(
             refresh_loop(),
             self._connect_websocket(),
             self._polling_fallback(),
             return_exceptions=True,
         )
+
+        # Surface any unexpected task-level exceptions so they are visible in
+        # the logs even though return_exceptions=True prevents them from
+        # crashing the whole pipeline.
+        for result in results:
+            if isinstance(result, Exception):
+                log.error(f"[watcher] Component exited with error: {type(result).__name__}: {result}")
+
+        if not self._ws_connected:
+            log.warning(
+                "[watcher] Market watcher shutting down in polling-only mode — "
+                "WebSocket was never successfully established"
+            )
 
     def get_market_by_question(self, question_fragment: str) -> Market | None:
         """Find a tracked market by partial question match."""
